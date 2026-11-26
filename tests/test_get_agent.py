@@ -46,42 +46,23 @@ class GetAgentTest(unittest.TestCase):
             "AGENT_BASE_URL": "https://general.invalid/v1/chat/completions",
             "AGENT_API_KEY": "general-test-key",
         }
-        routes = [
-            (
-                "glm-5.2",
-                general_env,
-                "https://general.invalid/v1/",
-                "general-test-key",
-                "glm-5.2",
-            ),
-            (
-                "qwen3.5-9b",
-                general_env
-                | {
-                    "QWEN3_API_URL": "https://qwen.invalid/v1",
-                    "QWEN3_API_KEY": "qwen-test-key",
-                },
-                "https://qwen.invalid/v1/",
-                "qwen-test-key",
-                "qwen3.5-9b",
-            ),
-            (
-                "qwen3.5-9b",
-                general_env
-                | {
-                    "QWEN3_API_URL": "https://qwen.invalid/v1",
-                    "QWEN3_API_KEY": "qwen-test-key",
-                    "MODEL_QWEN3_5_9B_BASE_URL": "https://specific.invalid/v1",
-                    "MODEL_QWEN3_5_9B_API_KEY": "specific-test-key",
-                    "MODEL_QWEN3_5_9B_MODEL_ID": "served-qwen",
-                },
-                "https://specific.invalid/v1/",
-                "specific-test-key",
-                "served-qwen",
-            ),
-        ]
-        for model_name, env, endpoint, api_key, served_name in routes:
-            with self.subTest(model_name=model_name, endpoint=endpoint):
+        legacy_env = {
+            "AGENT_URL": "https://alias.invalid/v1",
+            "AGENT_KEY": "alias-test-key",
+            "QWEN3_API_URL": "https://qwen.invalid/v1",
+            "QWEN3_API_KEY": "qwen-test-key",
+            "MODEL_QWEN3_5_9B_BASE_URL": "https://specific.invalid/v1",
+            "MODEL_QWEN3_5_9B_API_KEY": "specific-test-key",
+            "MODEL_QWEN3_5_9B_MODEL_ID": "served-qwen",
+        }
+        for model_name in (
+            "glm-5.2",
+            "qwen3.5-9b",
+            "Qwen/Qwen3.8-27B",
+            "openai/gpt-5",
+            "anthropic/model",
+        ):
+            with self.subTest(model_name=model_name):
                 config = LLMConfig(max_tokens=32000, temperature=0.0)
                 parameters = Parameters(
                     model_name=model_name,
@@ -98,16 +79,14 @@ class GetAgentTest(unittest.TestCase):
                     return llm
 
                 with (
-                    patch.dict(os.environ, env, clear=True),
+                    patch.dict(os.environ, general_env | legacy_env, clear=True),
                     patch(
                         "finance_agent.model_factory.OpenAIModel",
                         side_effect=proxy_model,
                     ) as constructor,
-                    patch("finance_agent.model_factory.get_registry_model") as registry,
                 ):
                     agent = get_agent(parameters)
 
-                registry.assert_not_called()
                 self.assertEqual(constructor.call_count, 2)
                 self.assertIs(agent._llm, models[0])
                 tool = agent._tools["retrieve_information"]
@@ -123,17 +102,47 @@ class GetAgentTest(unittest.TestCase):
                 for call in constructor.call_args_list:
                     kwargs = call.kwargs
                     routed_config = kwargs["config"]
-                    self.assertEqual(kwargs["model_name"], served_name)
+                    self.assertEqual(kwargs["model_name"], model_name)
                     self.assertTrue(kwargs["use_completions"])
-                    self.assertEqual(routed_config.custom_endpoint, endpoint)
                     self.assertEqual(
-                        routed_config.custom_api_key.get_secret_value(), api_key
+                        routed_config.custom_endpoint, "https://general.invalid/v1/"
+                    )
+                    self.assertEqual(
+                        routed_config.custom_api_key.get_secret_value(),
+                        "general-test-key",
                     )
                     self.assertEqual(routed_config.max_tokens, 32000)
                     self.assertEqual(routed_config.temperature, 0.0)
                 self.assertEqual(config.model_dump(), original_config)
                 self.assertEqual(parameters.max_turns, 50)
                 self.assertIsNone(parameters.max_time)
+
+    def test_shared_endpoint_credentials_are_required(self) -> None:
+        cases = [
+            ({}, "AGENT_BASE_URL, AGENT_API_KEY"),
+            ({"AGENT_BASE_URL": "https://model.invalid/v1"}, "AGENT_API_KEY"),
+            ({"AGENT_API_KEY": "offline-test-key"}, "AGENT_BASE_URL"),
+            (
+                {
+                    "AGENT_URL": "https://alias.invalid/v1",
+                    "AGENT_KEY": "alias-test-key",
+                    "QWEN3_API_URL": "https://qwen.invalid/v1",
+                    "QWEN3_API_KEY": "qwen-test-key",
+                    "MODEL_QWEN3_5_9B_BASE_URL": "https://specific.invalid/v1",
+                    "MODEL_QWEN3_5_9B_API_KEY": "specific-test-key",
+                },
+                "AGENT_BASE_URL, AGENT_API_KEY",
+            ),
+            (
+                {"AGENT_BASE_URL": "  ", "AGENT_API_KEY": " "},
+                "AGENT_BASE_URL, AGENT_API_KEY",
+            ),
+        ]
+        for env, missing in cases:
+            with self.subTest(missing=missing, configured=list(env)):
+                with patch.dict(os.environ, env, clear=True):
+                    with self.assertRaisesRegex(ValueError, missing):
+                        get_model("qwen3.5-9b", LLMConfig())
 
     def test_injected_primary_model_is_preserved(self) -> None:
         config = LLMConfig(max_tokens=32000, temperature=0.0)
@@ -162,9 +171,14 @@ class GetAgentTest(unittest.TestCase):
 
 
 class ReasoningRequestTest(unittest.IsolatedAsyncioTestCase):
-    def make_agent(self, config: LLMConfig, extra_body: dict | None = None):
+    def make_agent(
+        self,
+        config: LLMConfig,
+        extra_body: dict | None = None,
+        model_name: str = "custom-model",
+    ):
         parameters = Parameters(
-            model_name="custom-model",
+            model_name=model_name,
             tools=["retrieve_information"],
             llm_config=config,
             extra_body=extra_body or {},
@@ -203,6 +217,7 @@ class ReasoningRequestTest(unittest.IsolatedAsyncioTestCase):
                 "chat_template_kwargs": {"enable_thinking": False},
                 "thinking_token_budget": 2048,
             },
+            model_name="Qwen/Qwen3.8-27B",
         )
         requests = []
 
@@ -214,7 +229,7 @@ class ReasoningRequestTest(unittest.IsolatedAsyncioTestCase):
                     "id": "offline-completion",
                     "object": "chat.completion",
                     "created": 0,
-                    "model": "custom-model",
+                    "model": parameters.model_name,
                     "choices": [
                         {
                             "index": 0,
@@ -248,6 +263,7 @@ class ReasoningRequestTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(requests), 2)
         for request in requests:
+            self.assertEqual(request["model"], "Qwen/Qwen3.8-27B")
             self.assertEqual(request["reasoning_effort"], "high")
             self.assertEqual(
                 request["chat_template_kwargs"], {"enable_thinking": False}
@@ -333,13 +349,7 @@ class ReasoningRequestTest(unittest.IsolatedAsyncioTestCase):
         first.extra_body["enable_thinking"] = False
         self.assertEqual(second.extra_body, {})
 
-    def test_factory_rejects_unsupported_route_and_conflicting_effort(self) -> None:
-        with patch("finance_agent.model_factory.get_registry_model") as registry:
-            with self.assertRaises(ValueError):
-                get_model(
-                    "anthropic/model", LLMConfig(), extra_body={"enable_thinking": True}
-                )
-            registry.assert_not_called()
+    def test_factory_rejects_conflicting_effort(self) -> None:
         with self.assertRaises(ValueError):
             get_model(
                 "custom-model",
@@ -382,7 +392,7 @@ class ReasoningCLITest(unittest.IsolatedAsyncioTestCase):
         assert runner.await_args is not None
         return runner.await_args.kwargs["parameters"]
 
-    async def test_default_does_not_override_registry_reasoning_profile(self) -> None:
+    async def test_default_preserves_backend_reasoning_defaults(self) -> None:
         parameters = await self.run_cli()
         self.assertNotIn("reasoning_effort", parameters.llm_config.model_fields_set)
         self.assertEqual(parameters.extra_body, {})
@@ -405,6 +415,16 @@ class ReasoningCLITest(unittest.IsolatedAsyncioTestCase):
                     },
                 )
 
+    async def test_model_ids_with_slashes_accept_backend_options(self) -> None:
+        parameters = await self.run_cli(
+            "--model",
+            "Qwen/Qwen3.8-27B",
+            "--extra-body",
+            '{"top_p":0.95,"top_k":20}',
+        )
+        self.assertEqual(parameters.model_name, "Qwen/Qwen3.8-27B")
+        self.assertEqual(parameters.extra_body, {"top_p": 0.95, "top_k": 20})
+
     async def test_invalid_options_fail_before_starting_agent(self) -> None:
         cases = [
             ["--extra-body", "{"],
@@ -419,7 +439,6 @@ class ReasoningCLITest(unittest.IsolatedAsyncioTestCase):
                 "--extra-body",
                 '{"reasoning_effort":"low"}',
             ],
-            ["--model", "anthropic/model", "--extra-body", '{"enable_thinking":true}'],
         ]
         for arguments in cases:
             with (

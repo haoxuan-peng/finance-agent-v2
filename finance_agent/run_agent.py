@@ -163,8 +163,8 @@ async def main():
         type=_parse_extra_body,
         metavar="JSON",
         help=(
-            "Extra request fields as a JSON object for bare-name custom Chat Completions "
-            'models, e.g. \'{"chat_template_kwargs":{"enable_thinking":true}}\''
+            "Extra request fields as a JSON object for the OpenAI-compatible endpoint, "
+            'e.g. \'{"chat_template_kwargs":{"enable_thinking":true}}\''
         ),
     )
     parser.add_argument(
@@ -175,8 +175,8 @@ async def main():
         type=str,
         default="anthropic/claude-sonnet-4-5-20250929",
         help=(
-            "Model to use. Bare names (for example glm-5.2) use the custom "
-            "OpenAI-compatible proxy; provider-qualified names use model-library."
+            "Model ID sent unchanged to the OpenAI-compatible endpoint configured by "
+            "AGENT_BASE_URL and AGENT_API_KEY."
         ),
     )
     parser.add_argument(

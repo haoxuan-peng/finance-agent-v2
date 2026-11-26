@@ -109,7 +109,7 @@ def get_agent(
     # - max_turns exceeded (when configured) -> final_error = MaxTurnsExceeded
     # - max_time exceeded (when configured) -> final_error = MaxTimeExceeded
     # - query error re-raised by before_query -> caught by outer except, final_error set
-    # - context window exceeded -> before_query truncates history, continues (not a stop)
+    # - context window exceeded -> truncate prior exchanges if available, otherwise stop
     # - text-only response (no tool calls) -> continues (overridden below, default would stop)
     #
     # Answer extraction (default_determine_answer):
@@ -128,6 +128,9 @@ def get_agent(
         (last item in history is a RawResponse, meaning no ToolResult was appended).
         """
         if isinstance(last_error, MaxContextWindowExceededError):
+            # Surface the original error once all prior exchanges have been removed.
+            if not any(isinstance(item, RawResponse) for item in history):
+                raise last_error
             return truncate_oldest(history)
         if history and isinstance(history[-1], RawResponse):
             history.append(

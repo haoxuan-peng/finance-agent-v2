@@ -4,15 +4,20 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2 as httpx
-from model_library.base import LLM, LLMConfig, TextInput
+from model_library.base import LLM, LLMConfig, RawResponse, TextInput
+from model_library.base.input import ToolCall
+from model_library.base.output import QueryResult
+from model_library.exceptions import MaxContextWindowExceededError
 from model_library.providers.openai import OpenAIModel
 from openai import AsyncOpenAI
 
-from finance_agent.get_agent import Parameters, get_agent
+from finance_agent.get_agent import Parameters, build_input, get_agent
 from finance_agent.model_factory import get_model
 from finance_agent.run_agent import main
 from finance_agent.tools import RetrieveInformation
@@ -168,6 +173,100 @@ class GetAgentTest(unittest.TestCase):
         self.assertEqual(helper_config.prompt_caching, "off")
         self.assertEqual(primary.prompt_caching, "5m")
         self.assertEqual(config.prompt_caching, "5m")
+
+
+class ContextOverflowTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.llm = MagicMock(spec=LLM)
+        self.llm.model_name = "context-overflow-test"
+        self.llm.max_tokens = None
+        self.agent = get_agent(
+            Parameters(
+                model_name="context-overflow-test",
+                tools=[],
+                max_turns=8,
+                llm_config=LLMConfig(),
+            ),
+            llm=self.llm,
+            log_dir=Path(self.directory.name),
+        )
+
+    async def test_first_query_overflow_preserves_provider_error(self) -> None:
+        error = MaxContextWindowExceededError(
+            "Provider context limit exceeded: input 1024 + output 65536 > 65536"
+        )
+        self.llm.query = AsyncMock(side_effect=error)
+        initial = build_input("Find revenue.")
+
+        result = await self.agent.run(initial, question_id="first-query-overflow")
+
+        self.llm.query.assert_awaited_once()
+        self.assertIsNotNone(result.final_error)
+        assert result.final_error is not None
+        self.assertEqual(result.final_error.type, "MaxContextWindowExceededError")
+        self.assertEqual(result.final_error.message, str(error))
+        self.assertEqual(result.final_history, initial)
+
+    async def test_truncating_an_exchange_allows_submission(self) -> None:
+        requests = []
+        error = MaxContextWindowExceededError("Provider context limit exceeded")
+
+        async def query(*, input, **kwargs):
+            requests.append(list(input))
+            if len(requests) == 2:
+                raise error
+            submitting = len(requests) == 3
+            return QueryResult(
+                output_text="Recovered answer." if submitting else "Draft.",
+                tool_calls=[
+                    ToolCall(
+                        id="submit-final",
+                        name="submit_final_result",
+                        args={"final_result": "Recovered answer."},
+                    )
+                ] if submitting else [],
+                history=[*input, RawResponse(response={"turn": len(requests)})],
+            )
+
+        self.llm.query = AsyncMock(side_effect=query)
+        initial = build_input("Find revenue.")
+
+        result = await self.agent.run(initial, question_id="recover-overflow")
+
+        self.assertEqual(self.llm.query.await_count, 3)
+        self.assertTrue(any(isinstance(item, RawResponse) for item in requests[1]))
+        self.assertEqual(requests[2], initial)
+        self.assertIsNone(result.final_error)
+        self.assertEqual(result.stop_reason.value, "done_tool")
+        self.assertEqual(result.final_answer, "Recovered answer.")
+
+    async def test_exhausted_history_stops_with_original_context_error(self) -> None:
+        requests = []
+        error = MaxContextWindowExceededError("Initial prompt still exceeds provider limit")
+
+        async def query(*, input, **kwargs):
+            requests.append(list(input))
+            if len(requests) > 1:
+                raise error
+            return QueryResult(
+                output_text="Draft.",
+                history=[*input, RawResponse(response={"turn": 1})],
+            )
+
+        self.llm.query = AsyncMock(side_effect=query)
+        initial = build_input("Find revenue.")
+
+        result = await self.agent.run(initial, question_id="exhausted-history")
+
+        self.assertEqual(self.llm.query.await_count, 3)
+        self.assertEqual(requests[2], initial)
+        self.assertIsNotNone(result.final_error)
+        assert result.final_error is not None
+        self.assertEqual(result.final_error.type, "MaxContextWindowExceededError")
+        self.assertEqual(result.final_error.message, str(error))
+        self.assertEqual(result.final_history, initial)
 
 
 class ReasoningRequestTest(unittest.IsolatedAsyncioTestCase):

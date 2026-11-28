@@ -138,3 +138,43 @@ documented model ID.
 ## Logs
 
 The agent writes detailed logs to the `logs/` directory. Each run creates a timestamped directory with per-question log files containing tool usage, token counts, and error tracking.
+
+## Converting trajectories to SFT
+
+Run `convert.py` from the project directory to export successful trajectories in
+ms-swift Agent JSONL format. For a layout such as
+`1121_top/trajectories/q001`, pass `1121_top` as the input root. The converter
+automatically masks failed tool calls, the assistant message before `Continue`,
+and system/user/tool-response context. It preserves assistant reasoning in
+`<think>` tags.
+
+To keep only trajectories whose evaluated rubric score is **strictly above 90%**:
+
+```bash
+python3 convert.py \
+  --input /path/to/1121_top \
+  --scores evaluations \
+  --score-above 90 \
+  --output /path/to/sft.jsonl
+```
+
+`--scores` accepts either a `scores.json` file produced by
+`finance_agent/evaluate_rollouts.py`, or a directory in which those reports are
+found recursively. The filter uses each item's `score.percent` (0–100). Use
+`--min-score 90` instead of `--score-above 90` to include scores equal to 90.
+Omit both the scores path and the threshold to retain the original conversion
+behavior. `--limit N` limits the number exported after filtering; multiple
+input roots can be supplied after `--input`.
+
+Scores are matched by source result path, then by the shared model/run/question
+path suffix when a server path prefix has changed. If the downloaded folders
+were renamed, a question ID and matching final answer can identify a unique
+source. The final answer must match in every case (ignoring surrounding
+whitespace). Missing, failed, or stale evaluations are skipped; ambiguous
+sources and conflicting or invalid scores are reported as conversion errors.
+
+The converter also writes `<output>.report.json`, including the score threshold,
+reports used, match counts, reasons for skipping trajectories, mask counts, and
+conversion errors. A successful trajectory must still have `success: true`,
+`stop_reason: "done_tool"`, and a nonempty final answer, and pass the existing
+history/tool-call validation.

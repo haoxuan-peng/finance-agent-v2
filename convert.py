@@ -3,8 +3,9 @@
 
 The converter reads the cumulative ``history.json`` from each successful question
 directory. It masks non-assistant context, failed tool calls, and the assistant
-message immediately preceding a ``Continue`` user message. Only use this script
-on trusted local harness logs: response fields can contain Python pickles.
+message immediately preceding a ``Continue`` user message. Optionally filter
+by rubric score using ``--scores evaluations --score-above 90``. Only use this
+script on trusted local harness logs: response fields can contain Python pickles.
 """
 
 from __future__ import annotations
@@ -13,16 +14,27 @@ import argparse
 import base64
 import binascii
 import json
+import math
 import os
 import pickle
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
 
 TURN_RE = re.compile(r"turn_(\d+)$")
 QUESTION_RE = re.compile(r"q\d+$", re.IGNORECASE)
+
+
+def score_percent(value: str) -> float:
+    try:
+        percent = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Score must be a number between 0 and 100") from exc
+    if not math.isfinite(percent) or not 0 <= percent <= 100:
+        raise argparse.ArgumentTypeError("Score must be a finite number between 0 and 100")
+    return percent
 
 
 def parse_args() -> argparse.Namespace:
@@ -33,7 +45,24 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--output", required=True, type=Path, help="Output JSONL path")
     parser.add_argument("--limit", type=int, default=None, help="Convert at most N successful records")
-    return parser.parse_args()
+    parser.add_argument(
+        "--scores", type=Path,
+        help="Evaluation scores.json, or a directory containing scores.json reports",
+    )
+    thresholds = parser.add_mutually_exclusive_group()
+    thresholds.add_argument(
+        "--score-above", type=score_percent,
+        help="Keep scores strictly greater than this percentage (0-100); requires --scores",
+    )
+    thresholds.add_argument(
+        "--min-score", type=score_percent,
+        help="Keep scores greater than or equal to this percentage (0-100); requires --scores",
+    )
+    args = parser.parse_args()
+    has_threshold = args.score_above is not None or args.min_score is not None
+    if (args.scores is not None) != has_threshold:
+        parser.error("Use --scores together with --score-above or --min-score")
+    return args
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -42,6 +71,91 @@ def load_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Expected JSON object: {path}")
     return value
+
+
+class EvaluationScores:
+    """Match evaluator items to trajectories, including downloaded server paths."""
+
+    def __init__(self, path: Path):
+        path = path.expanduser().resolve()
+        self.files = (
+            sorted(set(p.resolve() for p in path.rglob("scores.json")))
+            if path.is_dir() else [path]
+        )
+        if not self.files:
+            raise ValueError(f"No scores.json reports found under {path}")
+        self.by_path: dict[Path, list[dict[str, Any]]] = defaultdict(list)
+        self.by_suffix: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+        self.by_question: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for report_path in self.files:
+            items = load_json(report_path).get("items")
+            if not isinstance(items, list):
+                raise ValueError(f"Expected an evaluation report with an items list: {report_path}")
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError(f"Expected evaluation item objects: {report_path}")
+                qid = item.get("question_id")
+                if not isinstance(qid, str) or not QUESTION_RE.fullmatch(qid):
+                    raise ValueError(f"Invalid evaluation question_id in {report_path}: {qid!r}")
+                self.by_question[qid.casefold()].append(item)
+                source = item.get("source_result")
+                if not isinstance(source, str) or not source:
+                    continue  # Missing rollouts have no source_result.
+                source_path = Path(source)
+                if (
+                    source_path.name != "result.json"
+                    or source_path.parent.name.casefold() != qid.casefold()
+                ):
+                    raise ValueError(f"Evaluation source_result does not match {qid}: {source}")
+                self.by_path[source_path.expanduser().resolve()].append(item)
+                if len(source_path.parts) >= 4:
+                    self.by_suffix[source_path.parts[-4:]].append(item)
+
+    def find_score(self, question_dir: Path, final_answer: str) -> tuple[float | None, str]:
+        result_path = (question_dir / "result.json").resolve()
+        candidates = self.by_path.get(result_path)
+        match = "exact"
+        if not candidates:
+            candidates = self.by_suffix.get(result_path.parts[-4:])
+            match = "path_suffix"
+        if not candidates:
+            candidates = self.by_question.get(question_dir.name.casefold())
+            match = "answer"
+        if not candidates:
+            return None, "score_missing_skipped"
+
+        graded = [item for item in candidates if item.get("status") == "ok"]
+        if not graded:
+            return None, "score_unavailable_skipped"
+        matching = [
+            item for item in graded
+            if isinstance(item.get("final_answer"), str)
+            and item["final_answer"].strip() == final_answer.strip()
+        ]
+        if not matching:
+            return None, "score_answer_mismatch_skipped"
+        if match == "answer":
+            # A renamed run can still be matched by its answer, but never guess
+            # between distinct trajectories sharing a question ID and answer.
+            sources = {item.get("source_result") for item in matching}
+            if len(sources) != 1 or not all(isinstance(source, str) and source for source in sources):
+                raise ValueError(f"Ambiguous evaluation sources for {question_dir}")
+
+        percents: set[float] = set()
+        for item in matching:
+            score = item.get("score")
+            percent = score.get("percent") if isinstance(score, dict) else None
+            if (
+                isinstance(percent, bool)
+                or not isinstance(percent, (int, float))
+                or not math.isfinite(percent)
+                or not 0 <= percent <= 100
+            ):
+                raise ValueError(f"Invalid evaluation score.percent for {question_dir}: {percent!r}")
+            percents.add(float(percent))
+        if len(percents) != 1:
+            raise ValueError(f"Conflicting evaluation scores for {question_dir}: {sorted(percents)}")
+        return percents.pop(), match
 
 
 def turn_number(path: Path) -> int:
@@ -327,6 +441,13 @@ def main() -> None:
     if len(set(roots)) != len(roots):
         raise SystemExit("Duplicate input directories")
 
+    evaluations = None
+    if args.scores is not None:
+        try:
+            evaluations = EvaluationScores(args.scores)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Could not load evaluation scores: {exc}") from exc
+
     total_stats: Counter = Counter()
     errors: list[dict[str, str]] = []
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -345,6 +466,22 @@ def main() -> None:
                         if not successful_result(result):
                             total_stats[f"{root.name}:unsuccessful_skipped"] += 1
                             continue
+
+                        if evaluations is not None:
+                            percent, match = evaluations.find_score(question_dir, str(result["final_answer"]))
+                            if percent is None:
+                                total_stats[match] += 1
+                                total_stats[f"{root.name}:{match}"] += 1
+                                continue
+                            total_stats[f"score_matches:{match}"] += 1
+                            passes = (
+                                percent > args.score_above if args.score_above is not None
+                                else percent >= args.min_score
+                            )
+                            if not passes:
+                                total_stats["score_threshold_skipped"] += 1
+                                total_stats[f"{root.name}:score_threshold_skipped"] += 1
+                                continue
 
                         failed_ids, recorded_calls = failed_tool_call_ids(question_dir)
                         with final_history_path(question_dir).open("r", encoding="utf-8") as history_file:
@@ -394,6 +531,13 @@ def main() -> None:
         "stats": dict(sorted(total_stats.items())),
         "errors": errors,
     }
+    if evaluations is not None:
+        report["score_filter"] = {
+            "sources": [str(path) for path in evaluations.files],
+            "field": "score.percent",
+            "operator": ">" if args.score_above is not None else ">=",
+            "threshold": args.score_above if args.score_above is not None else args.min_score,
+        }
     with report_path.open("w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
         f.write("\n")
